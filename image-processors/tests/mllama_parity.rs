@@ -356,3 +356,36 @@ fn assert_close(observed: f64, expected: f64, tolerance: f64, label: &str) {
         "{label} mismatch: observed {observed}, expected {expected}, tolerance {tolerance}"
     );
 }
+
+#[test]
+fn maximum_fit_returns_unpadded_tiles_and_preserves_default_fit() {
+    let processor = MllamaImageProcessor::new(MllamaImageProcessorConfig {
+        tile_size: 5,
+        max_image_tiles: 4,
+        resample: ResizeFilter::Nearest,
+        resize_parity: ResizeParity::PixelExact,
+        ..Default::default()
+    })
+    .expect("valid processor");
+    for (width, height, expected_width, expected_height, count) in [
+        (3, 3, 10, 10, 4),
+        (6, 3, 10, 5, 2),
+        (3, 6, 5, 10, 2),
+        (24, 6, 20, 5, 4),
+    ] {
+        let frame = deterministic_frame(width, height, 0);
+        let (plan, tiles) = processor
+            .preprocess_image_tiles(&frame, true)
+            .expect("maximum fit");
+        assert_eq!(
+            plan.resized_size,
+            ImageSize::new(expected_height, expected_width).unwrap()
+        );
+        assert_eq!(tiles.len(), count);
+    }
+    let (plan, tiles) = processor
+        .preprocess_image_tiles(&deterministic_frame(3, 3, 0), false)
+        .expect("default fit");
+    assert_eq!(plan.resized_size, ImageSize::new(5, 5).unwrap());
+    assert_eq!(tiles.len(), 1);
+}

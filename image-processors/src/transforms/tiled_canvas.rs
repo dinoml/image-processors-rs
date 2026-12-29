@@ -243,15 +243,40 @@ pub fn tiled_canvas_plan(
     tile_size: usize,
     max_image_tiles: usize,
 ) -> Result<TiledCanvasPlan, TransformError> {
+    plan_canvas(original_size, tile_size, max_image_tiles, false)
+}
+
+impl TiledCanvasPlan {
+    /// Maximize aspect-preserving scale, breaking ties by minimum canvas area.
+    /// Unlike the default plan, allow enlargement beyond one tile.
+    ///
+    /// # Errors
+    /// Returns an error for invalid dimensions, tile limits or size overflow.
+    pub fn maximum_fit(
+        original_size: ImageSize,
+        tile_size: usize,
+        max_image_tiles: usize,
+    ) -> Result<Self, TransformError> {
+        plan_canvas(original_size, tile_size, max_image_tiles, true)
+    }
+}
+
+fn plan_canvas(
+    original_size: ImageSize,
+    tile_size: usize,
+    max_image_tiles: usize,
+    maximum_fit: bool,
+) -> Result<TiledCanvasPlan, TransformError> {
     validate_size(original_size)?;
     if tile_size == 0 {
         return Err(TransformError::InvalidScaleFactor(tile_size));
     }
     validate_max_image_tiles(max_image_tiles)?;
 
-    let grid = select_tiled_canvas_grid(original_size, tile_size, max_image_tiles)?;
+    let grid = select_tiled_canvas_grid(original_size, tile_size, max_image_tiles, maximum_fit)?;
     let canvas_size = tiled_canvas_size(grid, tile_size)?;
-    let resized_size = fit_size_to_tiled_canvas(original_size, canvas_size, tile_size)?;
+    let resized_size =
+        fit_size_to_tiled_canvas(original_size, canvas_size, tile_size, maximum_fit)?;
     let padding = Padding::new(
         0,
         canvas_size.width - resized_size.width,
@@ -369,6 +394,7 @@ fn select_tiled_canvas_grid(
     original_size: ImageSize,
     tile_size: usize,
     max_image_tiles: usize,
+    maximum_fit: bool,
 ) -> Result<TiledCanvasGrid, TransformError> {
     let grids = supported_tiled_canvas_grids(max_image_tiles)?;
     let mut has_upscaling_candidate = false;
@@ -393,7 +419,11 @@ fn select_tiled_canvas_grid(
             scale,
             area: checked_pixels(canvas)?,
         };
-        if is_better_tiled_canvas_candidate(candidate, best, has_upscaling_candidate) {
+        if is_better_tiled_canvas_candidate(
+            candidate,
+            best,
+            has_upscaling_candidate && !maximum_fit,
+        ) {
             best = Some(candidate);
         }
     }
@@ -444,9 +474,16 @@ fn fit_size_to_tiled_canvas(
     original_size: ImageSize,
     canvas_size: ImageSize,
     tile_size: usize,
+    maximum_fit: bool,
 ) -> Result<ImageSize, TransformError> {
-    let target_width = original_size.width.clamp(tile_size, canvas_size.width);
-    let target_height = original_size.height.clamp(tile_size, canvas_size.height);
+    let (target_width, target_height) = if maximum_fit {
+        (canvas_size.width, canvas_size.height)
+    } else {
+        (
+            original_size.width.clamp(tile_size, canvas_size.width),
+            original_size.height.clamp(tile_size, canvas_size.height),
+        )
+    };
     let scale_h = (target_height as f64) / (original_size.height as f64);
     let scale_w = (target_width as f64) / (original_size.width as f64);
 
