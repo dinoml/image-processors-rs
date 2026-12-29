@@ -345,6 +345,19 @@ impl MllamaImageProcessor {
         &self.config
     }
 
+    /// Return the selected canvas and its row-major tiles without batch padding.
+    /// Set `resize_to_max_canvas` to maximize the fit scale without an upscale cap.
+    ///
+    /// # Errors
+    /// Reports canvas planning, image transformation or tensor conversion errors.
+    pub fn preprocess_image_tiles(
+        &self,
+        image: &ImageFrame,
+        resize_to_max_canvas: bool,
+    ) -> Result<(TiledCanvasPlan, Vec<Tensor>), ImageProcessorError> {
+        prepare_mllama_tiles(&self.config, &self.processor, image, resize_to_max_canvas)
+    }
+
     /// Returns the underlying generic tile tensor processor.
     pub fn image_processor(&self) -> &ImageProcessor {
         &self.processor
@@ -1108,12 +1121,6 @@ fn prepare_gemma3_frames(
 }
 
 #[derive(Clone, Debug)]
-struct MllamaPreparedFrames {
-    plan: TiledCanvasPlan,
-    frames: Vec<ImageFrame>,
-}
-
-#[derive(Clone, Debug)]
 struct MllamaPreprocessBatch {
     pixel_values: Tensor,
     original_sizes: Vec<ImageSize>,
@@ -1183,16 +1190,12 @@ fn preprocess_mllama_samples(
         let mut grids = Vec::with_capacity(sample.len());
         let mut image_tensors = Vec::with_capacity(sample.len());
         for image in *sample {
-            let prepared = prepare_mllama_frames(config, image)?;
-            let mut tensors = Vec::with_capacity(prepared.frames.len());
-            for frame in prepared.frames {
-                tensors.push(processor.preprocess_image(&frame)?);
-            }
-            tile_counts.push(prepared.plan.grid.tile_count()?);
-            original_sizes.push(prepared.plan.original_size);
-            reshaped_sizes.push(prepared.plan.resized_size);
-            canvas_sizes.push(prepared.plan.canvas_size);
-            grids.push(prepared.plan.grid);
+            let (plan, tensors) = prepare_mllama_tiles(config, processor, image, false)?;
+            tile_counts.push(plan.grid.tile_count()?);
+            original_sizes.push(plan.original_size);
+            reshaped_sizes.push(plan.resized_size);
+            canvas_sizes.push(plan.canvas_size);
+            grids.push(plan.grid);
             image_tensors.push(tensors);
         }
         sample_grids.push(grids);
@@ -1220,12 +1223,18 @@ fn preprocess_mllama_samples(
     })
 }
 
-fn prepare_mllama_frames(
+fn prepare_mllama_tiles(
     config: &MllamaImageProcessorConfig,
+    processor: &ImageProcessor,
     image: &ImageFrame,
-) -> Result<MllamaPreparedFrames, ImageProcessorError> {
+    resize_to_max_canvas: bool,
+) -> Result<(TiledCanvasPlan, Vec<Tensor>), ImageProcessorError> {
     let original_size = ImageSize::new(image.height(), image.width())?;
-    let plan = tiled_canvas_plan(original_size, config.tile_size, config.max_image_tiles)?;
+    let plan = if resize_to_max_canvas {
+        TiledCanvasPlan::maximum_fit(original_size, config.tile_size, config.max_image_tiles)?
+    } else {
+        tiled_canvas_plan(original_size, config.tile_size, config.max_image_tiles)?
+    };
     let mut working = if image.pixel_format() == config.pixel_format {
         image.clone()
     } else {
@@ -1245,7 +1254,11 @@ fn prepare_mllama_frames(
     }
 
     let frames = split_mllama_tiles(config, &working, plan.grid)?;
-    Ok(MllamaPreparedFrames { plan, frames })
+    let mut tensors = Vec::with_capacity(frames.len());
+    for frame in frames {
+        tensors.push(processor.preprocess_image(&frame)?);
+    }
+    Ok((plan, tensors))
 }
 
 fn split_mllama_tiles(
