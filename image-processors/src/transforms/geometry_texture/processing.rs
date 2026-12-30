@@ -460,7 +460,12 @@ impl<'a> SurfaceBvh<'a> {
     }
 
     pub(super) fn closest(&self, point: [f32; 3]) -> ([f32; 3], f32) {
-        let mut best = (point, f32::INFINITY);
+        let (p, distance, _) = self.closest_face(point);
+        (p, distance)
+    }
+
+    pub(super) fn closest_face(&self, point: [f32; 3]) -> ([f32; 3], f32, usize) {
+        let mut best = (point, f32::INFINITY, 0);
         let mut stack = vec![0];
         let bound = |node: &Node| {
             (0..3)
@@ -490,12 +495,12 @@ impl<'a> SurfaceBvh<'a> {
                     let d = sub(p, point);
                     let distance = dot(d, d);
                     if distance < best.1 {
-                        best = (p, distance);
+                        best = (p, distance, f);
                     }
                 }
             }
         }
-        (best.0, best.1.sqrt())
+        (best.0, best.1.sqrt(), best.2)
     }
 }
 

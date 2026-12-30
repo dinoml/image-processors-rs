@@ -8,6 +8,7 @@ use thiserror::Error;
 
 pub mod multiview;
 mod processing;
+pub mod sparse;
 pub use processing::{
     cleanup_mesh, remesh_narrow_band_dc, simplify_mesh, unify_face_orientations, ChartOptions,
     RemeshOptions,
@@ -194,17 +195,38 @@ pub fn flexible_dual_grid_to_mesh(
     split_weights: &[f32],
     resolution: usize,
 ) -> Result<TriangleSurface, GeometryError> {
+    dual_mesh(grid, Some(split_weights), None, resolution)
+}
+
+/// Triangulate signed crossings in sample coordinates using unweighted normal alignment.
+/// # Errors
+/// Reports malformed grids or mismatched sign rows.
+pub fn signed_dual_grid_to_mesh(
+    grid: &FlexibleDualGrid,
+    inside_first: &[[bool; 3]],
+    resolution: usize,
+) -> Result<TriangleSurface, GeometryError> {
+    dual_mesh(grid, None, Some(inside_first), resolution)
+}
+
+fn dual_mesh(
+    grid: &FlexibleDualGrid,
+    weights: Option<&[f32]>,
+    signs: Option<&[[bool; 3]]>,
+    resolution: usize,
+) -> Result<TriangleSurface, GeometryError> {
     let count = grid.coordinates.len();
     if resolution == 0
         || grid.vertices.len() != count
         || grid.intersected.len() != count
-        || split_weights.len() != count
+        || weights.is_some_and(|w| w.len() != count)
+        || signs.is_some_and(|s| s.len() != count)
         || count > u32::MAX as usize
     {
         return Err(GeometryError::Invalid("dual-grid rows or resolution"));
     }
     if grid.vertices.iter().flatten().any(|v| !v.is_finite())
-        || split_weights.iter().any(|v| !v.is_finite() || *v <= 0.0)
+        || weights.is_some_and(|w| w.iter().any(|v| !v.is_finite() || *v <= 0.0))
     {
         return Err(GeometryError::Invalid(
             "dual-grid local vertices or split weights",
@@ -223,12 +245,19 @@ pub fn flexible_dual_grid_to_mesh(
         ));
     }
     let scale = 1.0 / resolution as f32;
-    let vertices = grid
+    let vertices: Vec<[f32; 3]> = grid
         .coordinates
         .iter()
         .zip(&grid.vertices)
         .map(|(coordinate, local)| {
-            std::array::from_fn(|axis| (coordinate[axis] as f32 + local[axis]) * scale - 0.5)
+            std::array::from_fn(|axis| {
+                let sample = coordinate[axis] as f32 + local[axis];
+                if signs.is_some() {
+                    sample
+                } else {
+                    sample * scale - 0.5
+                }
+            })
         })
         .collect();
     let index = grid
@@ -246,6 +275,7 @@ pub fn flexible_dual_grid_to_mesh(
         [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
     ];
     let mut faces = Vec::new();
+    let mut outward = Vec::new();
     for (row, coordinate) in grid.coordinates.iter().enumerate() {
         for (axis, axis_offsets) in offsets.iter().enumerate() {
             if !grid.intersected[row][axis] {
@@ -263,8 +293,19 @@ pub fn flexible_dual_grid_to_mesh(
             }
             let quad = quad.into_iter().collect::<Option<Vec<_>>>();
             if let Some(quad) = quad {
-                let first = split_weights[quad[0] as usize] * split_weights[quad[2] as usize];
-                let second = split_weights[quad[1] as usize] * split_weights[quad[3] as usize];
+                let (first, second) = if let Some(w) = weights {
+                    (
+                        w[quad[0] as usize] * w[quad[2] as usize],
+                        w[quad[1] as usize] * w[quad[3] as usize],
+                    )
+                } else {
+                    // The reference scores the first four flattened split indices.
+                    let score = |indices: [usize; 4]| {
+                        let [a, b, c, d] = indices.map(|i| vertices[quad[i] as usize]);
+                        dot(cross(sub(b, a), sub(c, a)), cross(sub(c, b), sub(d, b))).abs()
+                    };
+                    (score([0, 1, 2, 0]), score([0, 1, 3, 3]))
+                };
                 if !first.is_finite() || !second.is_finite() {
                     return Err(GeometryError::Invalid("dual-grid split product overflow"));
                 }
@@ -273,15 +314,20 @@ pub fn flexible_dual_grid_to_mesh(
                 } else {
                     [0, 1, 3, 3, 1, 2]
                 };
-                faces.extend(
-                    split
-                        .as_chunks::<3>()
-                        .0
-                        .iter()
-                        .map(|triangle| [quad[triangle[0]], quad[triangle[1]], quad[triangle[2]]]),
-                );
+                for triangle in split.as_chunks::<3>().0 {
+                    let [a, b, c] = triangle.map(|i| quad[i]);
+                    if signs.is_some_and(|s| s[row][axis]) {
+                        outward.push([c, b, a]);
+                    } else {
+                        faces.push([a, b, c]);
+                    }
+                }
             }
         }
+    }
+    if signs.is_some() {
+        outward.append(&mut faces);
+        faces = outward;
     }
     let result = TriangleSurface { vertices, faces };
     result.validate()?;
