@@ -6,6 +6,11 @@ Rust-first media loading and image processor primitives for model image processo
 without antialiasing, using aligned corners or half-pixel coordinates. Values
 remain floating point throughout resizing, including depth-map restoration.
 
+`transforms::geometry_texture::TriangleSurface::to_vertex_glb` writes geometry
+in the supplied coordinate frame with optional normals, linear RGBA colors and
+custom `_METALLIC` and `_ROUGHNESS` channels. `TexturedSurface::to_glb` embeds
+PNG textures and keeps its existing coordinate conversion.
+
 For a workflow-oriented introduction to the public crate surface, see the
 **[Rust API usage guide](docs/USAGE.md)**.
 
