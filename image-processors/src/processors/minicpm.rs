@@ -303,8 +303,7 @@ pub fn image(
         .slice_mode
         .unwrap_or(settings["slice_mode"].as_bool().unwrap_or(true));
     let resize = settings["do_resize"].as_bool().unwrap_or(true);
-    // The original MiniCPM-V API and its four-patch alignment remain unchanged.
-    // The OCR processor opts into its source-specific image policy via JSON.
+    // OCR and MiniCPM-V 2.5 opt in via their checkpoint metadata.
     let ocr_image = settings["image_processor_type"] == "MiniCPMOcrImageProcessor";
     let ocr = ocr_image || settings["video_processor_type"] == "MiniCPMOcrVideoProcessor";
     let policy = if ocr_image {
@@ -330,6 +329,10 @@ pub fn image(
                 _ => return Err(invalid("downsample_mode must be 4x or 16x")),
             },
         }
+    } else if settings["image_processor_type"] == "MiniCPMVImageProcessor"
+        && settings["version"].as_f64() == Some(2.5)
+    {
+        1
     } else {
         4
     };
@@ -765,6 +768,29 @@ mod ocr_original_reference_tests {
             assert_eq!(case.expected_shape.iter().product::<usize>(), packed.len());
         }
     }
+    #[test]
+    fn minicpmv25_aligns_to_one_patch_only_for_the_matching_profile() {
+        let frame =
+            ImageFrame::new(42, 28, PixelFormat::Rgb8, vec![255; 42 * 28 * 3]).expect("RGB");
+        // MiniCPM-Llama3-V-2_5 fd7f352, find_best_resize with upscaling.
+        for (processor, version, expected) in [
+            ("MiniCPMVImageProcessor", Some(2.5), (364, 546)),
+            ("MiniCPMVImageProcessor", None, (392, 560)),
+            ("MiniCPMVImageProcessor", Some(2.6), (392, 560)),
+            ("MiniCPMV4_6ImageProcessor", Some(2.5), (392, 560)),
+        ] {
+            let settings = serde_json::json!({"image_processor_type":processor, "version":version,
+                "scale_resolution":448,"do_rescale":false,"do_normalize":false});
+            let result =
+                image(&frame, &settings, &ProcessorOptions::default(), 14).expect("resize");
+            assert_eq!(
+                (result.rasters[0].height, result.rasters[0].width),
+                expected,
+                "{processor} {version:?}"
+            );
+        }
+    }
+
     #[test]
     fn ocr_options_reach_public_image_preparation_and_preserve_legacy_alignment() {
         let fixtures = original();
