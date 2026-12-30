@@ -1249,88 +1249,183 @@ impl TexturedSurface {
         let mut material_png = Cursor::new(Vec::new());
         image::DynamicImage::ImageRgb8(material)
             .write_to(&mut material_png, image::ImageFormat::Png)?;
-        let mut binary = Vec::new();
-        let mut views = Vec::new();
-        let mut append = |data: &[u8], target: Option<u32>| {
-            while binary.len() % 4 != 0 {
-                binary.push(0);
-            }
-            let offset = binary.len();
-            binary.extend_from_slice(data);
-            let mut view =
-                serde_json::json!({"buffer":0,"byteOffset":offset,"byteLength":data.len()});
-            if let Some(target) = target {
-                view["target"] = target.into();
-            }
-            views.push(view);
-            views.len() - 1
-        };
-        let converted = self
+        let positions: Vec<_> = self
             .surface
             .vertices
             .iter()
             .map(|v| [v[0], v[2], -v[1]])
-            .collect::<Vec<_>>();
-        let floats = |values: Vec<f32>| {
-            values
-                .into_iter()
-                .flat_map(f32::to_le_bytes)
-                .collect::<Vec<_>>()
+            .collect();
+        let normals: Vec<_> = self.normals.iter().map(|v| [v[0], v[2], -v[1]]).collect();
+        let uv: Vec<_> = self.uvs.iter().map(|v| [v[0], 1.0 - v[1]]).collect();
+        let mut glb = Glb::default();
+        glb.positions(&positions);
+        glb.attribute("NORMAL", &normals);
+        glb.attribute("TEXCOORD_0", &uv);
+        glb.indices(&self.surface.faces);
+        let color = glb.view(color_png.get_ref(), None);
+        let material = glb.view(material_png.get_ref(), None);
+        let mut json=glb.scene(serde_json::json!({"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"baseColorFactor":[1,1,1,1],"metallicRoughnessTexture":{"index":1},"metallicFactor":1,"roughnessFactor":1},"doubleSided":self.double_sided,"alphaMode":"OPAQUE"}));
+        json["images"] = serde_json::json!([{"bufferView":color,"mimeType":"image/png"},{"bufferView":material,"mimeType":"image/png"}]);
+        json["textures"] = serde_json::json!([{"source":0},{"source":1}]);
+        glb.finish(json)
+    }
+}
+
+/// Per-vertex surface attributes in the caller's coordinate frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VertexAttributes<'a> {
+    /// Optional unit normals. Omit to allow flat shading.
+    pub normals: Option<&'a [[f32; 3]]>,
+    /// Linear RGBA values in the unit interval.
+    pub colors: Option<&'a [[f32; 4]]>,
+    /// Optional metallic and roughness values per vertex, in that order.
+    pub metallic_roughness: Option<&'a [[f32; 2]]>,
+}
+
+/// Factors for a vertex-colored or uniformly shaded surface.
+#[derive(Debug, Clone, Copy)]
+pub struct VertexMaterial {
+    /// Linear RGBA multiplier.
+    pub base_color: [f32; 4],
+    /// Metallic factor.
+    pub metallic: f32,
+    /// Roughness factor.
+    pub roughness: f32,
+    /// Render both sides of each triangle.
+    pub double_sided: bool,
+}
+
+impl TriangleSurface {
+    /// Encode a GLB without rotating the surface. Custom scalar attributes
+    /// `_METALLIC` and `_ROUGHNESS` retain per-vertex material channels.
+    /// # Errors
+    /// Reports empty or malformed meshes, mismatched or invalid attributes,
+    /// out-of-range material factors, size overflow and JSON errors.
+    pub fn to_vertex_glb(
+        &self,
+        attributes: VertexAttributes<'_>,
+        material: VertexMaterial,
+    ) -> Result<Vec<u8>, GeometryError> {
+        self.validate()?;
+        let n = self.vertices.len();
+        let unit = |v: &f32| (0.0..=1.0).contains(v);
+        if n == 0
+            || self.faces.is_empty()
+            || !material
+                .base_color
+                .iter()
+                .chain([&material.metallic, &material.roughness])
+                .all(unit)
+            || attributes
+                .normals
+                .is_some_and(|a| a.len() != n || !a.iter().flatten().all(|v| v.is_finite()))
+            || attributes
+                .colors
+                .is_some_and(|a| a.len() != n || !a.iter().flatten().all(unit))
+            || attributes
+                .metallic_roughness
+                .is_some_and(|a| a.len() != n || !a.iter().flatten().all(unit))
+        {
+            return Err(GeometryError::Invalid("GLB surface or vertex material"));
+        }
+        let mut glb = Glb::default();
+        glb.positions(&self.vertices);
+        if let Some(normals) = attributes.normals {
+            glb.attribute("NORMAL", normals);
+        }
+        if let Some(colors) = attributes.colors {
+            glb.attribute("COLOR_0", colors);
+        }
+        if let Some(channels) = attributes.metallic_roughness {
+            for (index, name) in ["_METALLIC", "_ROUGHNESS"].iter().enumerate() {
+                glb.attribute(
+                    name,
+                    &channels.iter().map(|p| [p[index]]).collect::<Vec<_>>(),
+                );
+            }
+        }
+        glb.indices(&self.faces);
+        let json=glb.scene(serde_json::json!({"pbrMetallicRoughness":{"baseColorFactor":material.base_color,"metallicFactor":material.metallic,"roughnessFactor":material.roughness},"doubleSided":material.double_sided}));
+        glb.finish(json)
+    }
+}
+
+#[derive(Default)]
+struct Glb {
+    binary: Vec<u8>,
+    views: Vec<serde_json::Value>,
+    accessors: Vec<serde_json::Value>,
+    attributes: BTreeMap<String, usize>,
+}
+
+impl Glb {
+    fn view(&mut self, data: &[u8], target: Option<u32>) -> usize {
+        while !self.binary.len().is_multiple_of(4) {
+            self.binary.push(0);
+        }
+        let mut view =
+            serde_json::json!({"buffer":0,"byteOffset":self.binary.len(),"byteLength":data.len()});
+        if let Some(target) = target {
+            view["target"] = target.into();
+        }
+        self.binary.extend_from_slice(data);
+        self.views.push(view);
+        self.views.len() - 1
+    }
+    fn attribute<const N: usize>(&mut self, name: &str, values: &[[f32; N]]) {
+        let data: Vec<_> = values
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let view = self.view(&data, Some(34962));
+        let kind = if N == 1 {
+            "SCALAR".to_string()
+        } else {
+            format!("VEC{N}")
         };
-        let position = append(
-            &floats(converted.iter().flatten().copied().collect()),
-            Some(34962),
-        );
-        let normal = append(
-            &floats(
-                self.normals
-                    .iter()
-                    .flat_map(|v| [v[0], v[2], -v[1]])
-                    .collect(),
-            ),
-            Some(34962),
-        );
-        let uv = append(
-            &floats(self.uvs.iter().flat_map(|v| [v[0], 1.0 - v[1]]).collect()),
-            Some(34962),
-        );
-        let faces = append(
-            &self
-                .surface
-                .faces
+        self.attributes
+            .insert(name.to_owned(), self.accessors.len());
+        self.accessors.push(serde_json::json!({"bufferView":view,"componentType":5126,"count":values.len(),"type":kind}));
+    }
+    fn positions(&mut self, values: &[[f32; 3]]) {
+        self.attribute("POSITION", values);
+        let min: [f32; 3] =
+            std::array::from_fn(|i| values.iter().map(|p| p[i]).fold(f32::INFINITY, f32::min));
+        let max: [f32; 3] = std::array::from_fn(|i| {
+            values
                 .iter()
-                .flatten()
-                .flat_map(|value| value.to_le_bytes())
-                .collect::<Vec<_>>(),
-            Some(34963),
-        );
-        let color = append(color_png.get_ref(), None);
-        let material = append(material_png.get_ref(), None);
-        let min: [f32; 3] = std::array::from_fn(|axis| {
-            converted
-                .iter()
-                .map(|v| v[axis])
-                .fold(f32::INFINITY, f32::min)
-        });
-        let max: [f32; 3] = std::array::from_fn(|axis| {
-            converted
-                .iter()
-                .map(|v| v[axis])
+                .map(|p| p[i])
                 .fold(f32::NEG_INFINITY, f32::max)
         });
-        let json = serde_json::json!({
+        let position = &mut self.accessors[self.attributes["POSITION"]];
+        position["min"] = min.into();
+        position["max"] = max.into();
+    }
+    fn indices(&mut self, faces: &[[u32; 3]]) {
+        let data: Vec<_> = faces
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let view = self.view(&data, Some(34963));
+        self.accessors.push(serde_json::json!({"bufferView":view,"componentType":5125,"count":faces.len()*3,"type":"SCALAR"}));
+    }
+    fn scene(&self, material: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
-            "buffers":[{"byteLength":binary.len()}],"bufferViews":views,
-            "accessors":[{"bufferView":position,"componentType":5126,"count":count,"type":"VEC3","min":min,"max":max},{"bufferView":normal,"componentType":5126,"count":count,"type":"VEC3"},{"bufferView":uv,"componentType":5126,"count":count,"type":"VEC2"},{"bufferView":faces,"componentType":5125,"count":self.surface.faces.len()*3,"type":"SCALAR"}],
-            "images":[{"bufferView":color,"mimeType":"image/png"},{"bufferView":material,"mimeType":"image/png"}],"textures":[{"source":0},{"source":1}],
-            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"baseColorFactor":[1,1,1,1],"metallicRoughnessTexture":{"index":1},"metallicFactor":1,"roughnessFactor":1},"doubleSided":self.double_sided,"alphaMode":"OPAQUE"}],
-            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}]
-        });
+            "buffers":[{"byteLength":self.binary.len()}],"bufferViews":self.views,"accessors":self.accessors,
+            "materials":[material],
+            "meshes":[{"primitives":[{"attributes":self.attributes,"indices":self.accessors.len()-1,"material":0}]}]
+        })
+    }
+    fn finish(self, json: serde_json::Value) -> Result<Vec<u8>, GeometryError> {
+        let mut binary = self.binary;
         let mut json = serde_json::to_vec(&json)?;
-        while json.len() % 4 != 0 {
+        while !json.len().is_multiple_of(4) {
             json.push(b' ');
         }
-        while binary.len() % 4 != 0 {
+        while !binary.len().is_multiple_of(4) {
             binary.push(0);
         }
         let total = u32::try_from(12usize + 8 + json.len() + 8 + binary.len())
@@ -1668,4 +1763,115 @@ pub fn inpaint_telea_u8(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod vertex_glb_tests {
+    use super::*;
+
+    const MATERIAL: VertexMaterial = VertexMaterial {
+        base_color: [1.; 4],
+        metallic: 0.,
+        roughness: 0.8,
+        double_sided: true,
+    };
+    fn triangle() -> TriangleSurface {
+        TriangleSurface {
+            vertices: vec![[0., -2., 1.], [0., 1., 1.], [1., 0., 1.]],
+            faces: vec![[0, 1, 2]],
+        }
+    }
+
+    fn parse(data: &[u8]) -> (serde_json::Value, &[u8]) {
+        let read = |i| u32::from_le_bytes(data[i..i + 4].try_into().expect("GLB word")) as usize;
+        assert_eq!(&data[..4], b"glTF");
+        assert_eq!(read(4), 2);
+        assert_eq!(read(8), data.len());
+        let end = 20 + read(12);
+        assert_eq!(&data[16..20], b"JSON");
+        assert_eq!(&data[end + 4..end + 8], b"BIN\0");
+        assert_eq!(read(end) + end + 8, data.len());
+        (
+            serde_json::from_slice(&data[20..end]).expect("scene"),
+            &data[end + 8..],
+        )
+    }
+
+    #[test]
+    fn preserves_frame_and_separate_vertex_channels() {
+        let colors = [[0., 0.5, 1., 0.25]; 3];
+        let mr = [[0.125, 0.75]; 3];
+        let bytes = triangle()
+            .to_vertex_glb(
+                VertexAttributes {
+                    colors: Some(&colors),
+                    metallic_roughness: Some(&mr),
+                    normals: None,
+                },
+                MATERIAL,
+            )
+            .expect("vertex material");
+        let (doc, bin) = parse(&bytes);
+        let prim = &doc["meshes"][0]["primitives"][0];
+        let attrs = &prim["attributes"];
+        assert!(attrs.get("NORMAL").is_none());
+        assert_eq!(
+            doc["accessors"][0]["min"],
+            serde_json::json!([0.0, -2.0, 1.0])
+        );
+        for (key, channel, expected) in [
+            ("POSITION", 1, -2.),
+            ("COLOR_0", 3, 0.25),
+            ("_METALLIC", 0, 0.125),
+            ("_ROUGHNESS", 0, 0.75),
+        ] {
+            let acc = &doc["accessors"][attrs[key].as_u64().expect("attribute") as usize];
+            assert_eq!(acc["count"], 3);
+            let view = &doc["bufferViews"][acc["bufferView"].as_u64().expect("view") as usize];
+            let start = view["byteOffset"].as_u64().expect("offset") as usize + channel * 4;
+            assert_eq!(
+                f32::from_le_bytes(bin[start..start + 4].try_into().expect("float")),
+                expected
+            );
+        }
+        assert_eq!(prim["indices"], 4);
+        assert_eq!(&bin[bin.len() - 4..], &2u32.to_le_bytes());
+    }
+    #[test]
+    fn supports_geometry_only_and_normals() {
+        for normals in [None, Some(&[[0., 0., 1.]; 3][..])] {
+            let bytes = triangle()
+                .to_vertex_glb(
+                    VertexAttributes {
+                        normals,
+                        ..Default::default()
+                    },
+                    MATERIAL,
+                )
+                .expect("geometry");
+            let (doc, _) = parse(&bytes);
+            let attrs = &doc["meshes"][0]["primitives"][0]["attributes"];
+            assert_eq!(attrs.get("NORMAL").is_some(), normals.is_some());
+            assert!(attrs.get("COLOR_0").is_none());
+        }
+    }
+    #[test]
+    fn rejects_invalid_vertex_data() {
+        for attrs in [
+            VertexAttributes {
+                colors: Some(&[[0.; 4]]),
+                ..Default::default()
+            },
+            VertexAttributes {
+                normals: Some(&[[f32::NAN; 3]; 3]),
+                ..Default::default()
+            },
+            VertexAttributes {
+                metallic_roughness: Some(&[[1.1, 0.]; 3]),
+                ..Default::default()
+            },
+        ] {
+            assert!(triangle().to_vertex_glb(attrs, MATERIAL).is_err());
+        }
+    }
 }
