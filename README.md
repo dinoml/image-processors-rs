@@ -476,6 +476,13 @@ rejected for this tensor profile. Existing resize profiles retain their behavior
 
 ## Usage
 
+### MiniCPM-V image alignment
+
+Pass the checkpoint settings to `processors::minicpm::image`. With
+`image_processor_type` set to `MiniCPMVImageProcessor` and numeric `version`
+2.5, both the source image and its slices align to one vision patch.
+MiniCPM-V 4.6 retains four-patch alignment. OCR uses its own downsample mode.
+
 ### Preprocess a file with CLIP defaults
 
 Family wrappers carry the model-specific resize, normalization, and layout
